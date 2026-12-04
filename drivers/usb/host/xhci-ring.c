@@ -458,33 +458,53 @@ static void record_transfer_result(struct usb_device *udev,
  *
  * A persistent interrupt queue (e.g. a USB keyboard) posts TRBs that may
  * complete at any time, placing a transfer event on the shared event ring in
- * the middle of an unrelated control/bulk transfer. If @event belongs to the
- * active interrupt queue, record its result and stash it for the next
- * xhci_poll_int_queue() so the blocking waiter does not mistake it for its own
- * transfer. The caller must still acknowledge the event afterwards.
+ * the middle of an unrelated transfer or while another queue is polled. If
+ * @event belongs to one of the controller's interrupt queues, record its result
+ * and stash it for the next xhci_poll_int_queue() of that queue, so that no
+ * other waiter mistakes it for its own transfer. The caller must still
+ * acknowledge the event afterwards.
  *
- * Return: true if the event was consumed by the interrupt queue.
+ * Return: true if the event was consumed by an interrupt queue.
  */
 static bool xhci_intq_take_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
 {
-	struct int_queue *q = ctrl->intq;
-	u32 field;
+	u32 field = le32_to_cpu(event->trans_event.flags);
+	struct int_queue *q;
 
-	if (!q || q->ready || q->current >= q->queuesize)
-		return false;
+	list_for_each_entry(q, &ctrl->intq_list, list) {
+		if (TRB_TO_SLOT_ID(field) != q->slot_id ||
+		    TRB_TO_EP_INDEX(field) != q->ep_index)
+			continue;
 
-	field = le32_to_cpu(event->trans_event.flags);
-	if (TRB_TO_SLOT_ID(field) != q->slot_id ||
-	    TRB_TO_EP_INDEX(field) != q->ep_index)
-		return false;
+		if (q->ready || q->current >= q->queuesize)
+			return false;
 
-	record_transfer_result(q->udev, event, q->elementsize);
-	xhci_inval_cache((uintptr_t)q->buffer + q->current * q->elementsize,
-			 q->elementsize);
-	q->ready = 1;
-	q->pending--;
+		record_transfer_result(q->udev, event, q->elementsize);
+		xhci_inval_cache((uintptr_t)q->buffer +
+				 q->current * q->elementsize, q->elementsize);
+		q->ready = 1;
+		q->pending--;
 
-	return true;
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * xhci_intq_consume() - hand out the completion stashed for an interrupt queue
+ *
+ * Return: the element of the queue's buffer that completed.
+ */
+static void *xhci_intq_consume(struct int_queue *q)
+{
+	void *result = q->buffer + q->current * q->elementsize;
+
+	/* pending was already decremented when the event was stashed */
+	q->ready = 0;
+	q->current++;
+
+	return result;
 }
 
 /**
@@ -786,11 +806,10 @@ struct int_queue *xhci_create_int_queue(struct usb_device *udev,
 	giveback_first_trb(udev, ep_index, start_cycle, start_trb);
 
 	/*
-	 * Register as the active interrupt queue so blocking control/bulk
-	 * transfers can hand off completions that land on the shared event
-	 * ring while this endpoint is armed.
+	 * Register the queue so that completions landing on the shared event
+	 * ring while this endpoint is armed reach it, whoever reaps them.
 	 */
-	ctrl->intq = q;
+	list_add_tail(&q->list, &ctrl->intq_list);
 
 	return q;
 fail:
@@ -811,23 +830,18 @@ void *xhci_poll_int_queue(struct usb_device *udev, struct int_queue *q)
 	struct xhci_ctrl *ctrl = xhci_get_ctrl(udev);
 	union xhci_trb *event;
 	trb_type type;
-	void *result;
 
 	/* Queue fully consumed: caller must destroy/recreate it. */
 	if (q->current >= q->queuesize)
 		return NULL;
 
 	/*
-	 * A blocking control/bulk transfer may already have reaped this
-	 * queue's completion off the shared event ring and stashed it for us.
+	 * A blocking transfer or the poll of another queue may already have
+	 * reaped this queue's completion off the shared event ring and
+	 * stashed it for us.
 	 */
-	if (q->ready) {
-		/* pending was already decremented when the event was reaped */
-		q->ready = 0;
-		result = q->buffer + q->current * q->elementsize;
-		q->current++;
-		return result;
-	}
+	if (q->ready)
+		return xhci_intq_consume(q);
 
 	while (event_ready(ctrl)) {
 		event = ctrl->event_ring->dequeue;
@@ -849,24 +863,16 @@ void *xhci_poll_int_queue(struct usb_device *udev, struct int_queue *q)
 			continue;
 		}
 
-		/* A transfer event: make sure it is for this endpoint. */
-		if (TRB_TO_SLOT_ID(le32_to_cpu(event->trans_event.flags)) !=
-		    q->slot_id ||
-		    TRB_TO_EP_INDEX(le32_to_cpu(event->trans_event.flags)) !=
-		    q->ep_index) {
-			xhci_acknowledge_event(ctrl);
-			continue;
-		}
-
-		record_transfer_result(udev, event, q->elementsize);
+		/*
+		 * Several interrupt queues (e.g. two keyboards) share the
+		 * event ring. Stash the completion for whichever queue owns
+		 * it, this one included, instead of dropping it.
+		 */
+		xhci_intq_take_event(ctrl, event);
 		xhci_acknowledge_event(ctrl);
 
-		result = q->buffer + q->current * q->elementsize;
-		xhci_inval_cache((uintptr_t)result, q->elementsize);
-
-		q->current++;
-		q->pending--;
-		return result;
+		if (q->ready)
+			return xhci_intq_consume(q);
 	}
 
 	return NULL;
@@ -886,8 +892,7 @@ int xhci_destroy_int_queue(struct usb_device *udev, struct int_queue *q)
 	 * Unregister before aborting: abort_td() waits for this endpoint's own
 	 * stop event, which must not be diverted by xhci_intq_take_event().
 	 */
-	if (ctrl->intq == q)
-		ctrl->intq = NULL;
+	list_del(&q->list);
 
 	/*
 	 * abort_td() stops the endpoint and discards outstanding TRBs, but it

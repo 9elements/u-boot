@@ -1472,6 +1472,7 @@ int xhci_register(struct udevice *dev, struct xhci_hccr *hccr,
 	      ctrl, hccr, hcor);
 
 	ctrl->dev = dev;
+	INIT_LIST_HEAD(&ctrl->intq_list);
 
 	/*
 	 * XHCI needs to issue a Address device command to setup
