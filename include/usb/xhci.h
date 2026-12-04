@@ -1225,13 +1225,13 @@ struct xhci_ctrl {
 	struct xhci_virt_device *devs[MAX_HC_SLOTS];
 	struct usb_hub_descriptor hub_desc;
 	/*
-	 * Interrupt endpoints (e.g. a USB keyboard) post persistent TRBs that
+	 * Interrupt endpoints (e.g. USB keyboards) post persistent TRBs that
 	 * may complete at any time onto the single, shared event ring. This
-	 * points to the active interrupt queue so the blocking control/bulk
-	 * waiters can hand off its stray completions instead of mistaking them
-	 * for their own transfer.
+	 * lists the active interrupt queues so that whoever reaps such a
+	 * completion can hand it to its owner instead of mistaking it for its
+	 * own transfer or dropping it.
 	 */
-	struct int_queue *intq;
+	struct list_head intq_list;
 	int rootdev;
 	u16 hci_version;
 	int page_size;
@@ -1277,6 +1277,7 @@ int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
  * that only reports on key presses (and NAKs the idle IN endpoint) cheap.
  */
 struct int_queue {
+	struct list_head list;		/* entry in xhci_ctrl.intq_list */
 	struct usb_device *udev;	/* device that owns this queue */
 	int queuesize;			/* number of TRBs posted */
 	int elementsize;		/* bytes per element in @buffer */
