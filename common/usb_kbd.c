@@ -17,6 +17,7 @@
 #include <time.h>
 #include <watchdog.h>
 #include <asm/byteorder.h>
+#include <linux/list.h>
 #ifdef CONFIG_SANDBOX
 #include <asm/state.h>
 #endif
@@ -115,6 +116,10 @@ static const u8 usb_special_keys[] = {
 	(USB_KBD_NUMLOCK | USB_KBD_CAPSLOCK | USB_KBD_SCROLLLOCK)
 
 struct usb_kbd_pdata {
+	struct list_head list;
+	struct usb_device *udev;
+	unsigned long	last_poll;
+
 	unsigned long	intpipe;
 	int		intpktsize;
 	int		intinterval;
@@ -137,11 +142,20 @@ struct usb_kbd_pdata {
 
 extern int __maybe_unused net_busy_flag;
 
-/* The period of time between two calls of usb_kbd_testc(). */
-static unsigned long kbd_testc_tms;
+/*
+ * All probed USB keyboards. They share the single "usbkbd" stdio device, which
+ * reads from whichever keyboard has input.
+ */
+static LIST_HEAD(usb_kbd_list);
 
 int usb_kbd_remove_for_test(void)
 {
+	struct usb_kbd_pdata *data, *tmp;
+
+	/* Forget keyboards whose devices went away without being removed */
+	list_for_each_entry_safe(data, tmp, &usb_kbd_list, list)
+		list_del_init(&data->list);
+
 	return console_remove_by_name(DEVNAME);
 }
 
@@ -412,12 +426,16 @@ static inline void usb_kbd_poll_for_event(struct usb_device *dev)
 #endif
 }
 
-/* test if a character is in the queue */
+static bool usb_kbd_has_char(struct usb_kbd_pdata *data)
+{
+	return data->usb_in_pointer != data->usb_out_pointer;
+}
+
+/* test if a character is in the queue of any keyboard */
 static int usb_kbd_testc(struct stdio_dev *sdev)
 {
-	struct stdio_dev *dev;
-	struct usb_device *usb_kbd_dev;
 	struct usb_kbd_pdata *data;
+	int ret = 0;
 
 	/*
 	 * Polling the keyboard for an event can take dozens of milliseconds.
@@ -444,34 +462,36 @@ static int usb_kbd_testc(struct stdio_dev *sdev)
 		poll_delay = 0;
 #endif
 
-	dev = stdio_get_by_name(sdev->name);
-	usb_kbd_dev = (struct usb_device *)dev->priv;
-	data = usb_kbd_dev->privptr;
+	list_for_each_entry(data, &usb_kbd_list, list) {
+		if (get_timer(data->last_poll) >= poll_delay) {
+			usb_kbd_poll_for_event(data->udev);
+			data->last_poll = get_timer(0);
+		}
 
-	if (get_timer(kbd_testc_tms) >= poll_delay) {
-		usb_kbd_poll_for_event(usb_kbd_dev);
-		kbd_testc_tms = get_timer(0);
+		if (usb_kbd_has_char(data))
+			ret = 1;
 	}
 
-	return !(data->usb_in_pointer == data->usb_out_pointer);
+	return ret;
 }
 
-/* gets the character from the queue */
+/* gets the character from the queue of the first keyboard that has one */
 static int usb_kbd_getc(struct stdio_dev *sdev)
 {
-	struct stdio_dev *dev;
-	struct usb_device *usb_kbd_dev;
 	struct usb_kbd_pdata *data;
 
-	dev = stdio_get_by_name(sdev->name);
-	usb_kbd_dev = (struct usb_device *)dev->priv;
-	data = usb_kbd_dev->privptr;
+	for (;;) {
+		list_for_each_entry(data, &usb_kbd_list, list) {
+			if (usb_kbd_has_char(data))
+				goto found;
+		}
 
-	while (data->usb_in_pointer == data->usb_out_pointer) {
 		schedule();
-		usb_kbd_poll_for_event(usb_kbd_dev);
+		list_for_each_entry(data, &usb_kbd_list, list)
+			usb_kbd_poll_for_event(data->udev);
 	}
 
+found:
 	if (data->usb_out_pointer == USB_KBD_BUFFER_LEN - 1)
 		data->usb_out_pointer = 0;
 	else
@@ -630,6 +650,7 @@ static int probe_usb_keyboard(struct usb_device *dev)
 {
 	char *stdinname;
 	struct stdio_dev usb_kbd_dev;
+	struct usb_kbd_pdata *data;
 	unsigned int ifnum;
 	unsigned int max_ifnum = min((unsigned int)USB_MAX_ACTIVE_INTERFACES,
 				     (unsigned int)dev->config.no_of_if);
@@ -643,39 +664,52 @@ static int probe_usb_keyboard(struct usb_device *dev)
 	if (ifnum >= max_ifnum)
 		return -ENOENT;
 
+	data = dev->privptr;
+	data->udev = dev;
+	list_add_tail(&data->list, &usb_kbd_list);
+
+	/* A further keyboard joins the already registered stdio device. */
+	if (stdio_get_by_name(DEVNAME))
+		return 0;
+
 	/* Register the keyboard */
 	debug("USB KBD: register.\n");
 	memset(&usb_kbd_dev, 0, sizeof(struct stdio_dev));
 	strcpy(usb_kbd_dev.name, DEVNAME);
-	usb_kbd_dev.flags = DEV_FLAGS_INPUT | DEV_FLAGS_DM;
+	usb_kbd_dev.flags = DEV_FLAGS_INPUT;
 	usb_kbd_dev.getc = usb_kbd_getc;
 	usb_kbd_dev.tstc = usb_kbd_testc;
-	usb_kbd_dev.priv = (void *)dev;
 	error = stdio_register(&usb_kbd_dev);
 	if (error)
-		return error;
+		goto err;
 
 	stdinname = env_get("stdin");
 #if CONFIG_IS_ENABLED(CONSOLE_MUX)
 	if (strstr(stdinname, DEVNAME) != NULL) {
 		error = iomux_doenv(stdin, stdinname);
 		if (error)
-			return error;
+			goto err;
 	}
 #else
 	/* Check if this is the standard input device. */
 	if (!strcmp(stdinname, DEVNAME)) {
 		/* Reassign the console */
-		if (overwrite_console())
-			return 1;
+		if (overwrite_console()) {
+			error = 1;
+			goto err;
+		}
 
 		error = console_assign(stdin, DEVNAME);
 		if (error)
-			return error;
+			goto err;
 	}
 #endif
 
 	return 0;
+err:
+	/* The driver's remove() is not called after a failed probe. */
+	list_del_init(&data->list);
+	return error;
 }
 
 static int usb_kbd_probe(struct udevice *dev)
@@ -688,25 +722,25 @@ static int usb_kbd_probe(struct udevice *dev)
 static int usb_kbd_remove(struct udevice *dev)
 {
 	struct usb_device *udev = dev_get_parent_priv(dev);
-	struct usb_kbd_pdata *data;
+	struct usb_kbd_pdata *data = udev->privptr;
 	struct stdio_dev *sdev;
 	int ret;
 
+	list_del_init(&data->list);
+
+	/* The stdio device goes away with the last keyboard. */
 	sdev = stdio_get_by_name(DEVNAME);
-	if (!sdev) {
-		ret = -ENXIO;
-		goto err;
-	}
-	data = udev->privptr;
+	if (sdev && list_empty(&usb_kbd_list)) {
 #if CONFIG_IS_ENABLED(CONSOLE_MUX)
-	if (iomux_replace_device(stdin, DEVNAME, "nulldev")) {
-		ret = -ENOLINK;
-		goto err;
-	}
+		if (iomux_replace_device(stdin, DEVNAME, "nulldev")) {
+			ret = -ENOLINK;
+			goto err;
+		}
 #endif
-	if (stdio_deregister_dev(sdev, true)) {
-		ret = -EPERM;
-		goto err;
+		if (stdio_deregister_dev(sdev, true)) {
+			ret = -EPERM;
+			goto err;
+		}
 	}
 #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
 	destroy_int_queue(udev, data->intq);
@@ -716,6 +750,8 @@ static int usb_kbd_remove(struct udevice *dev)
 
 	return 0;
 err:
+	/* The keyboard stays in use */
+	list_add_tail(&data->list, &usb_kbd_list);
 	printf("%s: warning, ret=%d", __func__, ret);
 	return ret;
 }
