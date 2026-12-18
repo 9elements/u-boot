@@ -137,6 +137,14 @@ struct usb_kbd_pdata {
 	uint8_t		*new;
 	uint8_t		old[USB_KBD_BOOT_REPORT_SIZE];
 
+#ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
+	struct int_queue *aux_intq;
+	unsigned long	aux_pipe;
+	int		aux_pktsize;
+	int		aux_interval;
+	uint8_t		*aux_buf;
+#endif
+
 	uint8_t		flags;
 };
 
@@ -408,6 +416,14 @@ static inline void usb_kbd_poll_for_event(struct usb_device *dev)
 		usb_kbd_irq_worker(dev);
 #else
 	struct usb_kbd_pdata *data = dev->privptr;
+
+	if (data->aux_intq && poll_int_queue(dev, data->aux_intq)) {
+		destroy_int_queue(dev, data->aux_intq);
+		data->aux_intq = create_int_queue(dev, data->aux_pipe, 1,
+						  data->aux_pktsize,
+						  data->aux_buf,
+						  data->aux_interval);
+	}
 	if (poll_int_queue(dev, data->intq)) {
 		usb_kbd_irq_worker(dev);
 		/* We've consumed all queued int packets, create new */
@@ -499,6 +515,43 @@ found:
 
 	return data->usb_kbd_buffer[data->usb_out_pointer];
 }
+
+#ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
+/*
+ * Some combo keyboards send nothing on the keyboard interface until the
+ * reports of their other HID interface are read. Poll it and drop them.
+ */
+static void usb_kbd_start_aux(struct usb_device *dev,
+			      struct usb_kbd_pdata *data)
+{
+	int i;
+
+	for (i = 0; i < dev->config.no_of_if; i++) {
+		struct usb_interface *iface = &dev->config.if_desc[i];
+		struct usb_endpoint_descriptor *ep = &iface->ep_desc[0];
+
+		if (i == data->ifnum ||
+		    iface->desc.bInterfaceClass != USB_CLASS_HID ||
+		    !iface->no_of_ep || !(ep->bEndpointAddress & USB_DIR_IN) ||
+		    (ep->bmAttributes & USB_ENDPOINT_XFERTYPE_MASK) !=
+		    USB_ENDPOINT_XFER_INT)
+			continue;
+
+		data->aux_pipe = usb_rcvintpipe(dev, ep->bEndpointAddress);
+		data->aux_pktsize = min(usb_maxpacket(dev, data->aux_pipe),
+					USB_DMA_MINALIGN);
+		data->aux_interval = ep->bInterval;
+		data->aux_buf = memalign(USB_DMA_MINALIGN, USB_DMA_MINALIGN);
+		if (!data->aux_buf)
+			return;
+		data->aux_intq = create_int_queue(dev, data->aux_pipe, 1,
+						  data->aux_pktsize,
+						  data->aux_buf,
+						  data->aux_interval);
+		return;
+	}
+}
+#endif
 
 /* probes the USB device dev for keyboard type. */
 static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
@@ -598,6 +651,18 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 	usb_set_idle(dev, iface->desc.bInterfaceNumber, 0, 0);
 #endif
 
+	/* Some keyboards need an output report before they send reports */
+	{
+		ALLOC_ALIGN_BUFFER(uint32_t, leds, 1, USB_DMA_MINALIGN);
+
+		*leds = 0;
+		usb_control_msg(dev, usb_sndctrlpipe(dev, 0),
+				USB_REQ_SET_REPORT,
+				USB_TYPE_CLASS | USB_RECIP_INTERFACE, 0x200,
+				iface->desc.bInterfaceNumber, leds, 1,
+				USB_CNTL_TIMEOUT);
+	}
+
 	/*
 	 * Apple and Keychron keyboards do not report the device state. Reports
 	 * are only returned during key presses.
@@ -642,6 +707,9 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 		return 0;
 	}
 
+#ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
+	usb_kbd_start_aux(dev, data);
+#endif
 	/* Success. */
 	return 1;
 }
@@ -744,6 +812,9 @@ static int usb_kbd_remove(struct udevice *dev)
 	}
 #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
 	destroy_int_queue(udev, data->intq);
+	if (data->aux_intq)
+		destroy_int_queue(udev, data->aux_intq);
+	free(data->aux_buf);
 #endif
 	free(data->new);
 	free(data);
